@@ -234,6 +234,26 @@ public class ConsumerDeadLetterProcessingTest {
     }
 
     @Test(timeOut = 30000)
+    public void testTimedOutBatchIndexesForwardCandidatesOnce() throws Exception {
+        try (Fixture fixture = new Fixture(true)) {
+            fixture.deliver(MAX_REDELIVERIES);
+            Message<byte[]> first = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            Message<byte[]> second = fixture.consumer.receive(1, TimeUnit.SECONDS);
+            try {
+                fixture.consumer.redeliverUnacknowledgedMessages(Set.of(first.getMessageId(), second.getMessageId()));
+                fixture.assertSentMetadata(0, 1);
+                fixture.completeSend(0, SendCompletion.SUCCESS);
+                fixture.completeSend(1, SendCompletion.SUCCESS);
+                assertThat(fixture.acknowledgments).hasSize(1);
+                fixture.assertLastAcknowledgmentCoversEntry();
+            } finally {
+                first.release();
+                second.release();
+            }
+        }
+    }
+
+    @Test(timeOut = 30000)
     public void testPartialApplicationAcknowledgmentExcludesCachedBatchMessageFromDeadLetter() throws Exception {
         try (Fixture fixture = new Fixture(true)) {
             ByteBuf frame = fixture.deliver(MAX_REDELIVERIES);
