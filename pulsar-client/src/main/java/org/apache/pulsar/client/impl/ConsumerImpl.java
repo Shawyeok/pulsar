@@ -2784,12 +2784,9 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         ClientCnx cnx = cnx();
         if (isConnected() && cnx.getRemoteEndpointProtocolVersion() >= ProtocolVersion.v2.getValue()) {
             int messagesFromQueue = removeExpiredMessagesFromQueue(messageIds);
-            // Partitioned consumers track timeouts by batch index, but both DLQ forwarding and
-            // broker redelivery operate on whole entries. Group indexes before splitting the request.
-            Set<MessageIdAdv> entries = Sets.newHashSetWithExpectedSize(messageIds.size());
-            for (MessageId id : messageIds) {
-                entries.add(MessageIdAdvUtils.discardBatch(id));
-            }
+            // Redelivery and DLQ forwarding operate on entries, even when several batch indexes time out.
+            Set<MessageId> entries = messageIds.stream()
+                    .map(MessageIdAdvUtils::discardBatch).collect(Collectors.toSet());
             Iterables.partition(entries, MAX_REDELIVER_UNACKNOWLEDGED).forEach(ids -> {
                 getRedeliveryMessageIdData(ids).thenAccept(messageIdData -> {
                     if (!messageIdData.isEmpty()) {
@@ -2832,11 +2829,12 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         notifyPendingBatchReceivedCallBack(op.future);
     }
 
-    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageIdAdv> messageIds) {
+    private CompletableFuture<List<MessageIdData>> getRedeliveryMessageIdData(List<MessageId> messageIds) {
         if (messageIds == null || messageIds.isEmpty()) {
             return CompletableFuture.completedFuture(Collections.emptyList());
         }
-        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(messageId -> {
+        List<CompletableFuture<MessageIdData>> futures = messageIds.stream().map(originalMessageId -> {
+            final MessageIdAdv messageId = (MessageIdAdv) originalMessageId;
             CompletableFuture<Boolean> future = processPossibleToDLQ(messageId);
             return future.thenApply(sendToDLQ -> {
                 if (!sendToDLQ) {
@@ -2857,7 +2855,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         if (possibleSendToDeadLetterTopicMessages == null) {
             return CompletableFuture.completedFuture(false);
         }
-        List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(messageId);
+        MessageIdAdv deadLetterKey = MessageIdAdvUtils.discardBatch(messageId);
+        List<MessageImpl<T>> cachedMessages = possibleSendToDeadLetterTopicMessages.get(deadLetterKey);
         if (cachedMessages == null) {
             return CompletableFuture.completedFuture(false);
         }
@@ -2898,8 +2897,8 @@ public class ConsumerImpl<T> extends ConsumerBase<T> implements ConnectionHandle
         }, internalPinnedExecutor);
 
         return sendFuture.thenCompose(ignored -> {
-            possibleSendToDeadLetterTopicMessages.remove(messageId, cachedMessages);
-            return acknowledgeAsync(messageId).handle((v, ex) -> {
+            possibleSendToDeadLetterTopicMessages.remove(deadLetterKey, cachedMessages);
+            return acknowledgeAsync(deadLetterKey).handle((v, ex) -> {
                 if (ex != null) {
                     log.warn().attr("messageId", messageId).exception(ex)
                             .log("Failed to acknowledge the message of the original topic"
